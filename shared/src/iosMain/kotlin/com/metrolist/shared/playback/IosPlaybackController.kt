@@ -798,8 +798,9 @@ internal class IosPlaybackController(
                     preResolveKey = null
                     preResolveInstance = instance
                 }
+                // Routes that render ahead mix the next song into the end of this one long before it plays.
                 if (!inListenTogether && !sleepTimerController.isStopAfterCurrentSong && dur > 0L &&
-                    (pos >= 15_000L || pos >= dur - 30_000L)
+                    (pos >= 15_000L || pos >= dur - 30_000L || player.rendersAheadOutput)
                 ) {
                     val queueState = state.value
                     val queue = queueState.queue
@@ -1626,6 +1627,12 @@ internal class IosPlaybackController(
     override fun toggleShuffle() {
         if (!guestLocked) editQueue { toggleShuffle(legacyShuffle = Settings.shared.useLegacyShuffle) }
     }
+
+    internal val currentRepeatMode: RepeatMode
+        get() = repeatMode.value
+
+    internal val currentShuffle: Boolean
+        get() = isShuffled.value
 
     override fun toggleRepeat() {
         if (guestLocked) return

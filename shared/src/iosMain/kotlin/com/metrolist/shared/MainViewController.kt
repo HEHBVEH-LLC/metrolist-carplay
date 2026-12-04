@@ -49,7 +49,6 @@ import com.metrolist.shared.backup.defaultBackupFilename
 import com.metrolist.shared.backup.foreignImportMessage
 import com.metrolist.shared.backup.notifyIosAutomaticBackupSettingsChanged
 import com.metrolist.shared.crash.IosCrashRecovery
-import com.metrolist.shared.db.MusicDatabase
 import com.metrolist.shared.discord.IosDiscordPresenceEffect
 import com.metrolist.shared.generated.resources.Res
 import com.metrolist.shared.generated.resources.back
@@ -65,11 +64,9 @@ import com.metrolist.shared.listentogether.ListenTogetherTrackResolver
 import com.metrolist.shared.listentogether.toSongItem
 import com.metrolist.shared.model.canEdit
 import com.metrolist.shared.network.createHttpClient
-import com.metrolist.shared.playback.IosPlaybackController
+import com.metrolist.shared.playback.IosPlaybackSessions
 import com.metrolist.shared.playback.IosPlayerPlatformServices
-import com.metrolist.shared.playback.MusicPlayer
 import com.metrolist.shared.playlist.IosPlaylistCoverMapper
-import com.metrolist.shared.playlist.PendingPlaylistAdds
 import com.metrolist.shared.playlist.migrateIosPlaylistCovers
 import com.metrolist.shared.playlist.removeStoredPlaylistCover
 import com.metrolist.shared.playlist.setStoredPlaylistCover
@@ -79,11 +76,8 @@ import com.metrolist.shared.settings.LibraryFilterType
 import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.settings.defaultOpenTabRoot
 import com.metrolist.shared.state.GlobalYouTubeRepository
-import com.metrolist.shared.state.SongLikeState
-import com.metrolist.shared.state.SongMetadataState
 import com.metrolist.shared.state.closestContentCountry
 import com.metrolist.shared.state.contentCountryCodes
-import com.metrolist.shared.storage.IosAudioDownloadManager
 import com.metrolist.shared.storage.ResizableImageDiskCache
 import com.metrolist.shared.ui.crash.CrashLogsScreen
 import com.metrolist.shared.ui.listentogether.listenTogetherPresentationMessages
@@ -109,21 +103,14 @@ import com.metrolist.shared.utils.ArtworkSizingInterceptor
 import com.metrolist.shared.utils.Logger
 import com.metrolist.shared.utils.formatHistoryMonth
 import com.metrolist.shared.utils.isCrashReportingAvailable
-import com.metrolist.shared.widget.IosNowPlayingWidget
 import com.metrolist.shared.youtube.playback.IosPageBoundTokenHost
-import com.metrolist.shared.youtube.playback.IosPlaybackNetworkMonitor
-import com.metrolist.shared.youtube.playback.StreamResolver
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
-import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
@@ -132,7 +119,6 @@ import kotlinx.coroutines.withContext
 import okio.Path.Companion.toPath
 import org.jetbrains.compose.resources.getString
 import org.jetbrains.compose.resources.stringResource
-import org.koin.mp.KoinPlatform
 import platform.Foundation.NSCachesDirectory
 import platform.Foundation.NSDate
 import platform.Foundation.NSDateFormatter
@@ -170,6 +156,17 @@ fun handleOpenUrl(url: String) {
     oauthCallbackUrlChannel.trySend(url)
 }
 
+// Language tag and content country derived from the device locale.
+internal fun iosSystemContentLocale(): Pair<String, String> {
+    val current = NSLocale.currentLocale
+    val preferred =
+        (NSLocale.preferredLanguages.firstOrNull() as? String)
+            ?.takeIf(String::isNotBlank)
+            ?: current.localeIdentifier
+    val languageTag = preferred.replace('_', '-')
+    return languageTag to closestContentCountry(languageTag, current.countryCode.orEmpty())
+}
+
 @OptIn(ExperimentalForeignApi::class)
 @Composable
 fun MetrolistIOSApp() {
@@ -180,12 +177,6 @@ fun MetrolistIOSApp() {
         }
     }
     val presenter = LocalUIViewController.current
-    DisposableEffect(Unit) {
-        val networkMonitor = IosPlaybackNetworkMonitor()
-        networkMonitor.start()
-        onDispose { networkMonitor.stop() }
-    }
-    val koin = remember { KoinPlatform.getKoin() }
     var databaseGeneration by remember { mutableIntStateOf(0) }
     var appGeneration by remember { mutableIntStateOf(0) }
     var showMobileApp by remember { mutableStateOf(true) }
@@ -194,7 +185,8 @@ fun MetrolistIOSApp() {
     var pendingMobileDispose by remember { mutableStateOf<CompletableDeferred<Unit>?>(null) }
     var sessionClosed by remember { mutableStateOf(false) }
     val latestPendingDispose by rememberUpdatedState(pendingMobileDispose)
-    val database = remember(koin, databaseGeneration) { koin.get<MusicDatabase>() }
+    val session = remember(databaseGeneration) { IosPlaybackSessions.obtain() }
+    val database = session.database
     LaunchedEffect(database) {
         try {
             migrateIosPlaylistCovers(database)
@@ -204,31 +196,11 @@ fun MetrolistIOSApp() {
             Logger.w("PlaylistCover", "Managed cover migration failed: ${error::class.simpleName}")
         }
     }
-    val player = remember(koin, databaseGeneration) { koin.get<MusicPlayer>() }
-    val appJob = remember(databaseGeneration) { SupervisorJob(scope.coroutineContext[Job]) }
-    val appScope = remember(appJob) { CoroutineScope(scope.coroutineContext + appJob) }
-    LaunchedEffect(database, appScope) {
-        SongLikeState.recoverDatabaseLikes(database)
-        SongMetadataState.bind(database, appScope)
-        PendingPlaylistAdds.bind(database, appScope)
-    }
-    val downloadManager = remember(database, appScope) { IosAudioDownloadManager(database, appScope) }
-    val playbackController =
-        remember(player, appScope, database, downloadManager) {
-            IosPlaybackController(
-                player,
-                koin.get<StreamResolver>(),
-                database,
-                appScope,
-                audioStorage = downloadManager,
-                musicVideoResolver = koin.get(),
-            )
-        }
+    val player = session.player
+    val appScope = session.scope
+    val downloadManager = session.downloadManager
+    val playbackController = session.controller
     IosDiscordPresenceEffect(playbackController.state, player.playbackSpeed)
-    DisposableEffect(playbackController, player, appScope) {
-        IosNowPlayingWidget.bind(playbackController, player, appScope)
-        onDispose { IosNowPlayingWidget.unbind() }
-    }
     val listenTogetherClient = remember(appScope) { createHttpClient() }
     val listenTogetherMessages by rememberUpdatedState(listenTogetherPresentationMessages())
     val listenTogetherManager =
@@ -279,10 +251,7 @@ fun MetrolistIOSApp() {
         if (!sessionClosed) {
             listenTogetherManager.close()
             listenTogetherClient.close()
-            downloadManager.close()
-            playbackController.releaseMusicVideoSurfacePlayer()
-            appJob.cancel()
-            player.release()
+            IosPlaybackSessions.releaseFromUi(session)
         }
     }
     DisposableEffect(Unit) {
@@ -294,16 +263,7 @@ fun MetrolistIOSApp() {
     val localeChoices by produceState(emptyList<SettingsChoice>() to emptyList<SettingsChoice>()) {
         value = withContext(Dispatchers.Default) { iosContentLocaleChoices() }
     }
-    val systemLocale =
-        remember {
-            val current = NSLocale.currentLocale
-            val preferred =
-                (NSLocale.preferredLanguages.firstOrNull() as? String)
-                    ?.takeIf(String::isNotBlank)
-                    ?: current.localeIdentifier
-            val languageTag = preferred.replace('_', '-')
-            languageTag to closestContentCountry(languageTag, current.countryCode.orEmpty())
-        }
+    val systemLocale = remember { iosSystemContentLocale() }
 
     suspend fun closeDatabaseForRestore() {
         val disposed = CompletableDeferred<Unit>()
@@ -315,13 +275,7 @@ fun MetrolistIOSApp() {
         runCatching { listenTogetherManager.leaveRoomAndWait() }.onFailure { shutdownFailure = it }
         listenTogetherManager.close()
         listenTogetherClient.close()
-        runCatching { downloadManager.pauseAll() }.onFailure { shutdownFailure = it }
-        downloadManager.close()
-        player.stop()
-        playbackController.releaseMusicVideoSurfacePlayer()
-        appJob.cancelAndJoin()
-        player.release()
-        database.close()
+        IosPlaybackSessions.closeForRestore(session)?.let { shutdownFailure = it }
         sessionClosed = true
         shutdownFailure?.let { throw it }
     }

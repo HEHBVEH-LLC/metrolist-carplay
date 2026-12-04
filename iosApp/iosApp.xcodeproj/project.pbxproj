@@ -17,6 +17,9 @@
 		0D2A0F756E0843FCAD4C92EF /* NowPlayingWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = 30BA608FB3434B789256FEB4 /* NowPlayingWidget.swift */; };
 		EDFC469C43614527A9EDA6F3 /* PlaybackControlIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6248ACE966564BD7937F290B /* PlaybackControlIntent.swift */; };
 		18DBA4BBE27F41CFA62435D1 /* MetrolistWidget.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 5BD10189EFF94ADC9C2BF439 /* MetrolistWidget.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		C4A1F0E2B3D4456A8E9F0A11 /* CarPlaySceneDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = C4A1F0E2B3D4456A8E9F0A10 /* CarPlaySceneDelegate.swift */; };
+		C4A1F0E2B3D4456A8E9F0A13 /* CarPlayArtwork.swift in Sources */ = {isa = PBXBuildFile; fileRef = C4A1F0E2B3D4456A8E9F0A12 /* CarPlayArtwork.swift */; };
+		C4A1F0E2B3D4456A8E9F0A15 /* CarPlay.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = C4A1F0E2B3D4456A8E9F0A14 /* CarPlay.framework */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -58,6 +61,9 @@
 		4BF0479C26964C05BF45A59C /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		C3A9E5F1B2D84C6E8A7F9012 /* MetrolistWidget.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = MetrolistWidget.xcconfig; sourceTree = "<group>"; };
 		AD3BCDAA6E314168BAB838D9 /* MetrolistWidget.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = MetrolistWidget.entitlements; sourceTree = "<group>"; };
+		C4A1F0E2B3D4456A8E9F0A10 /* CarPlaySceneDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CarPlaySceneDelegate.swift; sourceTree = "<group>"; };
+		C4A1F0E2B3D4456A8E9F0A12 /* CarPlayArtwork.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CarPlayArtwork.swift; sourceTree = "<group>"; };
+		C4A1F0E2B3D4456A8E9F0A14 /* CarPlay.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CarPlay.framework; path = System/Library/Frameworks/CarPlay.framework; sourceTree = SDKROOT; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -66,6 +72,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				9FE61069A71042D393E7AA0B /* Sentry in Frameworks */,
+				C4A1F0E2B3D4456A8E9F0A15 /* CarPlay.framework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -98,6 +105,7 @@
 			children = (
 				5E06ED7E670B5D21A160DA9E /* iosApp.swift */,
 				9E78821C3D0A46F99CCA1319 /* Recognition */,
+				C4A1F0E2B3D4456A8E9F0A16 /* CarPlay */,
 				1E6D6B4964F047A8A6DC43F5 /* Assets.xcassets */,
 				A2402BE361735165BE944747 /* Configuration */,
 			);
@@ -128,6 +136,15 @@
 				B1C2D3E4F5061728394A5B86 /* MetrolistShortcuts.swift */,
 			);
 			path = Recognition;
+			sourceTree = "<group>";
+		};
+		C4A1F0E2B3D4456A8E9F0A16 /* CarPlay */ = {
+			isa = PBXGroup;
+			children = (
+				C4A1F0E2B3D4456A8E9F0A10 /* CarPlaySceneDelegate.swift */,
+				C4A1F0E2B3D4456A8E9F0A12 /* CarPlayArtwork.swift */,
+			);
+			path = CarPlay;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -275,6 +292,8 @@
 				655E9612DCB443F0B7A804BA /* RecognizeMusicIntent.swift in Sources */,
 				B1C2D3E4F5061728394A5B87 /* MetrolistShortcuts.swift in Sources */,
 				A11B22C33344455566677780 /* PlaybackControlIntent.swift in Sources */,
+				C4A1F0E2B3D4456A8E9F0A11 /* CarPlaySceneDelegate.swift in Sources */,
+				C4A1F0E2B3D4456A8E9F0A13 /* CarPlayArtwork.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

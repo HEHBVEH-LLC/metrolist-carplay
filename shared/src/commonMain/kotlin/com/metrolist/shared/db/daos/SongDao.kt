@@ -270,6 +270,17 @@ interface SongDao {
     @Query(
         """
         SELECT song.*
+        FROM (SELECT songId, MAX(timestamp) AS lastPlayed FROM event GROUP BY songId ORDER BY lastPlayed DESC LIMIT :limit) recent
+        JOIN song ON song.id = recent.songId
+        ORDER BY recent.lastPlayed DESC
+    """,
+    )
+    fun recentlyPlayedSongs(limit: Int): Flow<List<Song>>
+
+    @Transaction
+    @Query(
+        """
+        SELECT song.*
         FROM (SELECT songId AS eid,
                      SUM(CASE WHEN timestamp < (:now - 86400000 * 30 * 1) AND playTimeKnown = 1 THEN playTime ELSE 0 END) AS oldPlayTime,
                      SUM(CASE WHEN timestamp > (:now - 86400000 * 30 * 1) AND playTimeKnown = 1 THEN playTime ELSE 0 END) AS newPlayTime

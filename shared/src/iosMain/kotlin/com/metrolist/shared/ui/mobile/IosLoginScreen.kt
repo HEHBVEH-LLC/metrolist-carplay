@@ -84,6 +84,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import org.jetbrains.compose.resources.stringResource
 import platform.CoreGraphics.CGRectMake
+import platform.Foundation.HTTPMethod
 import platform.Foundation.NSError
 import platform.Foundation.NSHTTPCookie
 import platform.Foundation.NSURL
@@ -474,6 +475,9 @@ private fun WKWebView.loadLoginRequest(
     }
 }
 
+private fun String?.isYouTubeHost(): Boolean =
+    this != null && (this == "youtube.com" || endsWith(".youtube.com") || this == "youtu.be")
+
 private fun resolveYouTubeUrl(url: String): String =
     when {
         url.startsWith("http://") || url.startsWith("https://") -> url
@@ -489,6 +493,7 @@ private class IosLoginDelegate :
     var onStart: () -> Unit = {}
     var onFinish: (WKWebView) -> Unit = {}
     var onError: (NSError) -> Unit = {}
+    private var programmaticLoad: String? = null
 
     @ObjCSignatureOverride
     override fun webView(
@@ -525,14 +530,28 @@ private class IosLoginDelegate :
         decidePolicyForNavigationAction: WKNavigationAction,
         decisionHandler: (WKNavigationActionPolicy) -> Unit,
     ) {
-        val scheme = decidePolicyForNavigationAction.request.URL?.scheme
-        decisionHandler(
-            if (scheme == "http" || scheme == "https") {
-                WKNavigationActionPolicy.WKNavigationActionPolicyAllow
-            } else {
-                WKNavigationActionPolicy.WKNavigationActionPolicyCancel
-            },
-        )
+        val request = decidePolicyForNavigationAction.request
+        val url = request.URL
+        if (url == null || (url.scheme != "http" && url.scheme != "https")) {
+            decisionHandler(WKNavigationActionPolicy.WKNavigationActionPolicyCancel)
+            return
+        }
+        val target = url.absoluteString
+        // iOS hands tapped links and their redirects to YouTube hosts over to the installed YouTube apps, which ends
+        // sign-in. Loading the same request from code keeps it in this view.
+        if (decidePolicyForNavigationAction.targetFrame?.mainFrame == true &&
+            request.HTTPMethod == "GET" &&
+            url.host.isYouTubeHost() &&
+            url.host != webView.URL?.host &&
+            target != programmaticLoad
+        ) {
+            programmaticLoad = target
+            decisionHandler(WKNavigationActionPolicy.WKNavigationActionPolicyCancel)
+            webView.loadRequest(request)
+            return
+        }
+        if (target == programmaticLoad) programmaticLoad = null
+        decisionHandler(WKNavigationActionPolicy.WKNavigationActionPolicyAllow)
     }
 
     override fun webView(
