@@ -1,7 +1,6 @@
 package com.metrolist.shared.carplay
 
 import com.metrolist.shared.crash.IosCrashRecovery
-import com.metrolist.shared.iosSystemContentLocale
 import com.metrolist.shared.db.entities.toSongItem
 import com.metrolist.shared.generated.resources.Res
 import com.metrolist.shared.generated.resources.albums
@@ -26,11 +25,13 @@ import com.metrolist.shared.generated.resources.similar_to
 import com.metrolist.shared.generated.resources.songs
 import com.metrolist.shared.generated.resources.speed_dial
 import com.metrolist.shared.generated.resources.up_next
+import com.metrolist.shared.iosSystemContentLocale
 import com.metrolist.shared.model.AlbumItem
 import com.metrolist.shared.model.ArtistItem
 import com.metrolist.shared.model.EpisodeItem
 import com.metrolist.shared.model.PlaylistItem
 import com.metrolist.shared.model.RepeatMode
+import com.metrolist.shared.model.SearchFilter
 import com.metrolist.shared.model.SongItem
 import com.metrolist.shared.model.YTItem
 import com.metrolist.shared.model.isPodcast
@@ -74,6 +75,9 @@ private const val QUEUE_WINDOW = 50
 enum class CarPlaySectionStyle { CARDS, ROW, LIST }
 
 enum class CarPlayItemKind { SONG, ALBUM, PLAYLIST, ARTIST, LIKED, DOWNLOADED }
+
+/** What a Siri request asked to play. */
+enum class CarPlayVoiceKind { UNKNOWN, SONG, ALBUM, ARTIST, PLAYLIST }
 
 class CarPlayItem(
     val key: String,
@@ -143,6 +147,9 @@ object IosCarPlay {
     private val queues = mutableMapOf<String, List<SongItem>>()
     private val collectionTitles = mutableMapOf<String, String>()
     private var labels: CarPlayLabels? = null
+
+    // Siri requests arrive whether or not CarPlay is connected.
+    private val voiceScope = MainScope()
 
     val isAvailable: Boolean
         get() = KoinPlatform.getKoinOrNull() != null && !IosCrashRecovery.hasPendingReport
@@ -402,9 +409,69 @@ object IosCarPlay {
         SongLikeState.toggleLike(song)
     }
 
+    /**
+     * Plays the best YouTube Music match for a Siri request; an empty query resumes playback.
+     * Calls back with false when nothing could be played.
+     */
+    fun playVoiceRequest(
+        query: String,
+        kind: CarPlayVoiceKind,
+        shuffle: Boolean,
+        callback: (Boolean) -> Unit,
+    ) {
+        voiceScope.launch {
+            val session = IosPlaybackSessions.session.value ?: IosPlaybackSessions.obtain()
+            if (query.isBlank()) {
+                if (session.controller.state.value.currentSong == null) return@launch callback(false)
+                if (!session.controller.state.value.isPlaying) session.controller.togglePlayPause()
+                return@launch callback(true)
+            }
+            val match = runLoad(session) { voiceMatch(query, kind) }
+            val played =
+                when (match) {
+                    is SongItem -> {
+                        session.controller.play(match)
+                        true
+                    }
+
+                    is AlbumItem, is PlaylistItem, is ArtistItem -> {
+                        val key = collection(match).key
+                        val songs = runLoad(session) { collectionSongs(session, key) }.orEmpty()
+                        queues[key] = songs
+                        startQueue(session, songs, shuffle || match is ArtistItem, match.title)
+                        songs.isNotEmpty()
+                    }
+
+                    else -> {
+                        false
+                    }
+                }
+            Logger.i("CarPlay", "Siri request ${kind.name.lowercase()} played=$played")
+            callback(played)
+        }
+    }
+
+    private suspend fun voiceMatch(
+        query: String,
+        kind: CarPlayVoiceKind,
+    ): YTItem? {
+        val repository = GlobalYouTubeRepository.instance
+        val filter =
+            when (kind) {
+                CarPlayVoiceKind.UNKNOWN -> null
+                CarPlayVoiceKind.SONG -> SearchFilter.SONG
+                CarPlayVoiceKind.ALBUM -> SearchFilter.ALBUM
+                CarPlayVoiceKind.ARTIST -> SearchFilter.ARTIST
+                CarPlayVoiceKind.PLAYLIST -> SearchFilter.FEATURED_PLAYLIST
+            }
+        val results = if (filter == null) repository.search(query) else repository.searchFiltered(query, filter).items
+        return results.firstNotNullOfOrNull(::playable)?.takeUnless { it is SongItem && it.isUnavailable }
+    }
+
     fun startRadio() {
         val controller = IosPlaybackSessions.session.value?.controller ?: return
-        controller.state.value.currentSong?.let(controller::startRadio)
+        controller.state.value.currentSong
+            ?.let(controller::startRadio)
     }
 
     @OptIn(FlowPreview::class)
@@ -434,8 +501,8 @@ object IosCarPlay {
         }
     }
 
-    private suspend fun buildHome(state: HomeViewModel.HomeUiState): List<CarPlaySection> {
-        return buildList {
+    private suspend fun buildHome(state: HomeViewModel.HomeUiState): List<CarPlaySection> =
+        buildList {
             songSection("quick_picks", getString(Res.string.quick_picks), state.quickPicks, CarPlaySectionStyle.ROW)?.let(::add)
             itemSection("speed_dial", getString(Res.string.speed_dial), state.speedDialItems, CarPlaySectionStyle.CARDS)?.let(::add)
             songSection("keep_listening", getString(Res.string.keep_listening), state.keepListening, CarPlaySectionStyle.ROW)?.let(::add)
@@ -463,7 +530,6 @@ object IosCarPlay {
                 itemSection("sections:$index", section.title, section.items, CarPlaySectionStyle.CARDS)?.let(::add)
             }
         }
-    }
 
     private fun songSection(
         key: String,
@@ -554,24 +620,43 @@ object IosCarPlay {
         val repository = GlobalYouTubeRepository.instance
         val songs =
             when {
-                key == LIKED_KEY -> SongLikeState.likedSongs.value
-                key == DOWNLOADED_KEY -> dao.downloadedSongsByCreateDateAsc().first().asReversed().map { it.toSongItem() }
-                key.startsWith(LOCAL_PLAYLIST_PREFIX) ->
+                key == LIKED_KEY -> {
+                    SongLikeState.likedSongs.value
+                }
+
+                key == DOWNLOADED_KEY -> {
+                    dao
+                        .downloadedSongsByCreateDateAsc()
+                        .first()
+                        .asReversed()
+                        .map { it.toSongItem() }
+                }
+
+                key.startsWith(LOCAL_PLAYLIST_PREFIX) -> {
                     dao.playlistSongs(key.removePrefix(LOCAL_PLAYLIST_PREFIX)).first().map { it.song.toSongItem() }
+                }
+
                 key.startsWith(ALBUM_PREFIX) -> {
                     val id = key.removePrefix(ALBUM_PREFIX)
                     dao.albumSongs(id).first().map { it.toSongItem() }.ifEmpty {
                         repository.getAlbumPlaybackPage(id)?.songs.orEmpty()
                     }
                 }
-                key.startsWith(PLAYLIST_PREFIX) -> repository.getPlaylistPlaybackPage(key.removePrefix(PLAYLIST_PREFIX)).songs
+
+                key.startsWith(PLAYLIST_PREFIX) -> {
+                    repository.getPlaylistPlaybackPage(key.removePrefix(PLAYLIST_PREFIX)).songs
+                }
+
                 key.startsWith(ARTIST_PREFIX) -> {
                     val id = key.removePrefix(ARTIST_PREFIX)
                     dao.artistSongsByNameAsc(id).first().map { it.toSongItem() }.ifEmpty {
                         withTimeoutOrNull(20.seconds) { repository.getArtistSongs(id) }.orEmpty()
                     }
                 }
-                else -> return null
+
+                else -> {
+                    return null
+                }
             }
         return songs.filterNot { it.isUnavailable }
     }

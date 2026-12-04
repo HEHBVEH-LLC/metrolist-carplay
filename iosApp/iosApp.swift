@@ -7,6 +7,7 @@ import AVFoundation
 import BackgroundTasks
 import Combine
 import Foundation
+import Intents
 import MediaPlayer
 import Sentry
 import Shared
@@ -26,6 +27,7 @@ struct MetrolistApp: App {
         configureAppAudioSession()
         IosNowPlayingAnimatedArtworkBridge.shared.register(provider: IosNowPlayingAnimatedArtworkHost())
         IosNowPlayingWidget.shared.register(reloader: WidgetTimelineReloader())
+        IosBufferedAudio.shared.register(output: BufferedAudioOutput())
         if #available(iOS 17.0, *) {
             PlaybackControlIntent.handler = { IosNowPlayingWidget.shared.handle(command: $0) }
         }
@@ -80,6 +82,10 @@ private final class AutomaticBackupAppDelegate: NSObject, UIApplicationDelegate 
         NotificationCenter.default.addObserver(self, selector: #selector(schedule), name: settingsChanged, object: nil)
         schedule()
         return true
+    }
+
+    func application(_ application: UIApplication, handlerFor intent: INIntent) -> Any? {
+        intent is INPlayMediaIntent ? PlayMediaIntentHandler() : nil
     }
 
     @objc private func schedule() {

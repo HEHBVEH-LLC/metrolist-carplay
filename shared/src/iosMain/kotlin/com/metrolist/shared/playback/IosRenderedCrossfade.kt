@@ -125,6 +125,46 @@ internal class IosCrossfadeMixer {
 // Decodes the start of a song to interleaved float samples. AVAssetReader reads only local files, so a captured
 // stream is copied to a temporary file first; streams without a local copy cannot be mixed.
 @OptIn(ExperimentalForeignApi::class)
+/** A local copy of a song's audio. [isTemporary] copies belong to the caller, which deletes them with [discard]. */
+internal class IosLocalAudioFile(
+    val path: String,
+    private val isTemporary: Boolean,
+) {
+    fun discard() {
+        if (isTemporary) NSFileManager.defaultManager.removeItemAtPath(path, error = null)
+    }
+}
+
+/** The song as a local file: a downloaded file directly, otherwise a copy of the fully downloaded capture. */
+internal suspend fun iosLocalAudioFile(
+    resource: PlaybackResource,
+    capture: IosPlaybackCapture?,
+): IosLocalAudioFile? {
+    NSURL
+        .URLWithString(resource.url)
+        ?.takeIf { it.isFileURL() }
+        ?.path
+        ?.let { return IosLocalAudioFile(it, isTemporary = false) }
+    if (capture == null) return null
+    return try {
+        val mimeType = capture.playbackInformation().first?.substringBefore(';') ?: return null
+        val extension = UTType.typeWithMIMEType(mimeType)?.preferredFilenameExtension ?: return null
+        val path = "${NSTemporaryDirectory()}crossfade-${NSUUID().UUIDString}.$extension"
+        val file = IosLocalAudioFile(path, isTemporary = true)
+        try {
+            capture.copyCompleted(path)
+        } catch (error: Throwable) {
+            file.discard()
+            throw error
+        }
+        file
+    } catch (error: CancellationException) {
+        throw error
+    } catch (_: Exception) {
+        null
+    }
+}
+
 internal suspend fun decodeIosAudioOpening(
     resource: PlaybackResource,
     capture: IosPlaybackCapture?,
@@ -132,23 +172,11 @@ internal suspend fun decodeIosAudioOpening(
     sampleRate: Int,
     channels: Int,
 ): FloatArray? {
-    NSURL.URLWithString(resource.url)?.takeIf { it.isFileURL() }?.let { return decodeIosAudioFile(it, frames, sampleRate, channels) }
-    if (capture == null) return null
-    val files = NSFileManager.defaultManager
-    val path =
-        try {
-            val mimeType = capture.playbackInformation().first?.substringBefore(';') ?: return null
-            val extension = UTType.typeWithMIMEType(mimeType)?.preferredFilenameExtension ?: return null
-            "${NSTemporaryDirectory()}crossfade-${NSUUID().UUIDString}.$extension".also { capture.copyCompleted(it) }
-        } catch (error: CancellationException) {
-            throw error
-        } catch (_: Exception) {
-            return null
-        }
+    val file = iosLocalAudioFile(resource, capture) ?: return null
     return try {
-        decodeIosAudioFile(NSURL.fileURLWithPath(path), frames, sampleRate, channels)
+        decodeIosAudioFile(NSURL.fileURLWithPath(file.path), frames, sampleRate, channels)
     } finally {
-        files.removeItemAtPath(path, error = null)
+        file.discard()
     }
 }
 

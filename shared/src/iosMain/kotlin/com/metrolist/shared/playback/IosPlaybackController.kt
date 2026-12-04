@@ -839,16 +839,24 @@ internal class IosPlaybackController(
                                     if (nextQueuedSong == null) {
                                         // Queue the suggestion just before the crossfade window so it can be prepared
                                         // and faded into. Earlier promotion would persist an unplayed recommendation.
+                                        // Routes that render ahead also need it prepared to continue without a gap.
                                         combine(player.currentPosition, player.duration) { position, duration ->
-                                            val leadMs = (Settings.shared.crossfadeDuration * 1000f).toLong() + SUGGESTION_PREPARE_LEAD_MS
-                                            Settings.shared.crossfadeEnabled && duration > 0L && duration - position <= leadMs
+                                            val fadeMs =
+                                                if (Settings.shared.crossfadeEnabled) {
+                                                    (Settings.shared.crossfadeDuration * 1000f)
+                                                        .toLong()
+                                                } else {
+                                                    0L
+                                                }
+                                            val leadMs = fadeMs + SUGGESTION_PREPARE_LEAD_MS
+                                            preparesSuggestion() && duration > 0L && duration - position <= leadMs
                                         }.first { it }
                                         // Waiting can outlive a signed URL; the resolver reuses only fresh cache entries.
                                         resource = resolveAudioResource(nextSong)
                                         currentCoroutineContext().ensureActive()
                                         if (guestLocked || pendingPlayback.value != null || inListenTogether ||
                                             sleepTimerController.isStopAfterCurrentSong ||
-                                            !Settings.shared.crossfadeEnabled ||
+                                            !preparesSuggestion() ||
                                             repeatMode.value != RepeatMode.OFF ||
                                             (isFiniteQueue && !canAutoLoadMore) ||
                                             player.playbackInstance.value?.first != playbackInstanceId ||
@@ -1662,6 +1670,9 @@ internal class IosPlaybackController(
     override fun cancelSleepTimer() {
         sleepTimerController.cancel()
     }
+
+    // The buffered engine mixes the next song into the stream, so it needs the suggestion even without a crossfade.
+    private fun preparesSuggestion(): Boolean = Settings.shared.crossfadeEnabled || player.rendersAheadOutput
 
     private fun clearRadioState() {
         radioJob?.cancel()

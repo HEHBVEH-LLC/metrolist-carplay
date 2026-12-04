@@ -104,21 +104,21 @@ import platform.AVFoundation.AVPlayerItemNewAccessLogEntryNotification
 import platform.AVFoundation.AVPlayerItemNewErrorLogEntryNotification
 import platform.AVFoundation.AVPlayerItemStatusFailed
 import platform.AVFoundation.AVPlayerItemStatusReadyToPlay
-import platform.AVFoundation.AVQueuePlayer
-import platform.AVFoundation.actionAtItemEnd
 import platform.AVFoundation.AVPlayerItemTimeJumpedNotification
 import platform.AVFoundation.AVPlayerTimeControlStatusPlaying
 import platform.AVFoundation.AVPlayerTimeControlStatusWaitingToPlayAtSpecifiedRate
+import platform.AVFoundation.AVQueuePlayer
 import platform.AVFoundation.AVURLAsset
 import platform.AVFoundation.CMTimeRangeValue
+import platform.AVFoundation.actionAtItemEnd
 import platform.AVFoundation.addPeriodicTimeObserverForInterval
 import platform.AVFoundation.audioTimePitchAlgorithm
-import platform.AVFoundation.forwardPlaybackEndTime
 import platform.AVFoundation.automaticallyWaitsToMinimizeStalling
 import platform.AVFoundation.currentItem
 import platform.AVFoundation.currentTime
 import platform.AVFoundation.duration
 import platform.AVFoundation.error
+import platform.AVFoundation.forwardPlaybackEndTime
 import platform.AVFoundation.loadedTimeRanges
 import platform.AVFoundation.pause
 import platform.AVFoundation.play
@@ -173,6 +173,12 @@ import kotlin.coroutines.resume
 import kotlin.math.abs
 import kotlin.math.roundToLong
 import kotlin.time.TimeSource
+
+private const val ENGINE_SAMPLE_MS = 1_000L
+private const val ENGINE_UI_SAMPLE_MS = 250L
+
+// The next song must be mixed in this long before the point where the engine waits for it.
+private const val ENGINE_NEXT_DEADLINE_MS = 5_000L
 
 internal sealed interface IosPlaybackOverlapEvent {
     val outgoing: Pair<Long, SongItem>
@@ -272,6 +278,10 @@ class MusicPlayer internal constructor(
     internal fun currentPositionMs(): Long = nativePositionMs().coerceAtMost(_duration.value.takeIf { it > 0L } ?: Long.MAX_VALUE)
 
     private fun nativePositionMs(): Long {
+        if (engineActive) {
+            val output = IosBufferedAudio.output
+            return if (engineLoaded && output != null) (output.currentSeconds() * 1000).roundToLong() else _currentPosition.value
+        }
         if (isResourceReloadSeekPending || isPositionSeekPending || player.currentItem == null) {
             return _currentPosition.value
         }
@@ -302,6 +312,17 @@ class MusicPlayer internal constructor(
     private var interruptionObserverToken: NSObjectProtocol? = null
     private var routeChangeObserverToken: NSObjectProtocol? = null
     private var outputRendersAhead = false
+    private var engineActive = false
+    private var engineLoaded = false
+    private var engineFinishing = false
+    private var engineLastRendering: Boolean? = null
+    private var engineStartPositionMs = 0L
+    private var engineFailedInstanceId = 0L
+    private var nextEngineTrackId = 0L
+    private var engineCurrent: EngineTrack? = null
+    private var engineNext: EngineNext? = null
+    private var engineLoadJob: Job? = null
+    private var engineTicker: Job? = null
     internal val rendersAheadOutput: Boolean get() = outputRendersAhead
     private var currentMixer: IosCrossfadeMixer? = null
     private var renderedCrossfadePrepared: PreparedPlayback? = null
@@ -568,15 +589,25 @@ class MusicPlayer internal constructor(
             var lastPublishedRendering: Boolean? = null
             for (signal in sampleChanges) {
                 if (_currentSong.value == null) continue
+                if (engineActive) {
+                    sampleEngine()
+                    continue
+                }
                 queuedHandover?.let { handover ->
                     when (player.currentItem) {
-                        handover.item -> notifyPlaybackEnded()
+                        handover.item -> {
+                            notifyPlaybackEnded()
+                        }
+
                         // The queued item failed, so the queue ran out; change songs without the mixed handover.
                         null -> {
                             cancelRenderedCrossfade(flush = false)
                             notifyPlaybackEnded()
                         }
-                        else -> Unit
+
+                        else -> {
+                            Unit
+                        }
                     }
                 }
                 val activePlayer = player
@@ -812,6 +843,7 @@ class MusicPlayer internal constructor(
                 if (rendersAhead != outputRendersAhead) {
                     outputRendersAhead = rendersAhead
                     if (rendersAhead) cancelActiveCrossfade() else cancelRenderedCrossfade(flush = true)
+                    switchPlaybackOutputPath()
                 }
                 sampleChanges.trySend(Unit)
                 if (reasonNumber.unsignedLongValue == AVAudioSessionRouteChangeReasonOldDeviceUnavailable) {
@@ -844,6 +876,15 @@ class MusicPlayer internal constructor(
         pauseOnMute.cancelResume()
         val wasPlaying = wantsPlayback
         val positionMs = if (preservePlaybackInstance) currentPositionMs() else startPositionMs.coerceAtLeast(0L)
+        // A song moving between AVPlayer and the engine keeps the next song it had prepared.
+        val nextHandoff =
+            if (preservePlaybackInstance) {
+                engineNext?.let { Triple(it.song, it.resource, it.queueIndex) }
+                    ?: preparedPlayback?.let { Triple(it.song, it.resource, it.queueIndex) }
+            } else {
+                null
+            }
+        stopBufferedEngine()
         if (!preservePlaybackInstance) _loadError.value = null
 
         val nsUrl =
@@ -933,6 +974,38 @@ class MusicPlayer internal constructor(
                 _loadError.value = "unsupported-audio-representation"
             }
             return false
+        }
+        if (resource != null && canUseBufferedEngine(resource)) {
+            reusablePrepared?.player?.replaceCurrentItemWithPlayerItem(null)
+            if (preparedPlayback != null) cancelPreparedPlayback()
+            player.pause()
+            player.replaceCurrentItemWithPlayerItem(null)
+            resourceReloadFallback = null
+            if (playbackCapture === capture) playbackCache?.release(capture) else playbackCapture = capture
+            audioTapInstalled = false
+            audioTapGain = MutableStateFlow(1f)
+            activePitchAvailability.value = MutableStateFlow(false)
+            audioProcessingReady = true
+            currentMixer = null
+            startSilenceAnalysis(song, resource)
+            if (preservePlaybackInstance) {
+                playbackReporter.onPlaybackRecovered(
+                    previousPlaybackInstanceId = playbackInstanceId,
+                    playbackInstanceId = playbackInstanceId,
+                    positionMs = positionMs,
+                    format = resource.itag,
+                )
+            } else {
+                isQueueTransitionPending = false
+                pendingInterruptionRecovery = false
+                wantsPlayback = startPlaying
+                _isPlaying.value = startPlaying
+            }
+            _currentPosition.value = positionMs
+            startEngineTrack(song, resource, capture, positionMs)
+            nextHandoff?.let { (nextSong, nextResource, queueIndex) -> prepareNext(nextSong, nextResource, queueIndex) }
+            updateNowPlayingInfo()
+            return true
         }
         val asset =
             reusablePrepared?.asset ?: capture?.asset ?: AVURLAsset(
@@ -1051,6 +1124,7 @@ class MusicPlayer internal constructor(
             wantsPlayback = startPlaying
             _isPlaying.value = startPlaying
         }
+        nextHandoff?.let { (nextSong, nextResource, queueIndex) -> prepareNext(nextSong, nextResource, queueIndex) }
         updateNowPlayingInfo()
         return true
     }
@@ -1191,6 +1265,7 @@ class MusicPlayer internal constructor(
         pendingInterruptionRecovery = false
         cancelActiveCrossfade()
         player.pause()
+        if (engineActive) IosBufferedAudio.output?.pause()
         wantsPlayback = false
         _isPlaying.value = false
         playbackReporter.onPlaybackSample(
@@ -1226,6 +1301,20 @@ class MusicPlayer internal constructor(
         if (isQueueTransitionPending) return
         wasPlayingBeforeInterruption = false
         pendingInterruptionRecovery = false
+        if (engineActive) {
+            val output = IosBufferedAudio.output
+            // The engine has nothing left once the last song ended.
+            if (_loadError.value != null || output == null || (engineLoaded && output.currentTrackId() < 0L)) {
+                _currentSong.value?.let { emitQueuePlayback(it) }
+                return
+            }
+            configureAudioSession()
+            if (engineLoaded) output.play()
+            wantsPlayback = true
+            _isPlaying.value = true
+            updateNowPlayingInfo()
+            return
+        }
         // A queue player that continued into a handed-over song has no item left once that song ends.
         if (_currentPlaybackResource.value == null || _loadError.value != null || player.currentItem == null) {
             _currentSong.value?.let { emitQueuePlayback(it) }
@@ -1260,6 +1349,7 @@ class MusicPlayer internal constructor(
     }
 
     fun stop() {
+        stopBufferedEngine()
         pendingEofPlaybackInstanceId = null
         didEmitEof = false
         pauseOnMute.cancelResume()
@@ -1300,6 +1390,10 @@ class MusicPlayer internal constructor(
         _currentPosition.value = currentPositionMs()
         sampleChanges.trySend(Unit)
         cancelActiveCrossfade()
+        if (engineActive) {
+            seekBufferedEngine(position)
+            return
+        }
         lastSilenceSkipEndMs = 0L
         val resumeAfterReloadSeek = isResourceReloadSeekPending && wantsPlayback
         val seekGeneration = ++resourceReloadGeneration
@@ -1344,6 +1438,11 @@ class MusicPlayer internal constructor(
     }
 
     private fun applyPlaybackVolume(positionMs: Long = nativePositionMs()) {
+        if (engineActive) {
+            // Each song's normalization is part of its mixed audio.
+            IosBufferedAudio.output?.setVolume(playbackOutputGain(_volume.value, sleepTimerGain, 1f))
+            return
+        }
         val normalizationEnabled = Settings.shared.audioNormalization
         val level = Settings.shared.loudnessLevel
         val resource = _currentPlaybackResource.value
@@ -1404,6 +1503,10 @@ class MusicPlayer internal constructor(
                 .getOrNull(queueIndex)
                 ?.id != song.id || !isNextQueueIndex(queueIndex)
         ) {
+            return
+        }
+        if (engineActive) {
+            prepareEngineNext(song, resource, queueIndex)
             return
         }
         preparedPlayback?.takeIf { it.song.id == song.id && it.queueIndex == queueIndex }?.let { prepared ->
@@ -1553,6 +1656,7 @@ class MusicPlayer internal constructor(
     }
 
     private fun cancelPreparedPlayback() {
+        cancelEngineNext(force = false)
         cancelRenderedCrossfade(flush = true)
         preparedPlayback?.let { prepared ->
             prepared.closeObservations()
@@ -1754,6 +1858,360 @@ class MusicPlayer internal constructor(
         retiredPreparedPlayer = null
         retired.pause()
         retired.replaceCurrentItemWithPlayerItem(null)
+    }
+
+    // Buffered engine: routes that render ahead hear one continuous stream, with the next song mixed into it.
+
+    private class EngineTrack(
+        val id: Long,
+        val file: IosLocalAudioFile?,
+    )
+
+    private class EngineNext(
+        val id: Long,
+        val song: SongItem,
+        val resource: PlaybackResource,
+        val queueIndex: Int,
+        val capture: IosPlaybackCapture?,
+    ) {
+        var file: IosLocalAudioFile? = null
+        var queued = false
+        var job: Job? = null
+    }
+
+    private fun canUseBufferedEngine(resource: PlaybackResource?): Boolean =
+        outputRendersAhead && IosBufferedAudio.output != null && resource != null && !isListenTogetherActive() &&
+            engineFailedInstanceId != playbackInstanceId
+
+    private fun engineHoldSeconds(): Double =
+        if (Settings.shared.crossfadeEnabled) {
+            Settings.shared.crossfadeDuration
+                .toDouble()
+                .coerceIn(0.0, 15.0)
+        } else {
+            0.0
+        }
+
+    private fun engineGain(resource: PlaybackResource): Float =
+        playbackNormalizationGain(
+            resource.loudnessDb,
+            Settings.shared.audioNormalization,
+            Settings.shared.loudnessLevel,
+            resource.perceptualLoudnessDb,
+        )
+
+    private fun startEngineTrack(
+        song: SongItem,
+        resource: PlaybackResource,
+        capture: IosPlaybackCapture?,
+        positionMs: Long,
+    ) {
+        val output = IosBufferedAudio.output ?: return
+        engineLoadJob?.cancel()
+        cancelEngineNext(force = true)
+        engineCurrent?.file?.discard()
+        val trackId = ++nextEngineTrackId
+        engineCurrent = EngineTrack(trackId, null)
+        engineActive = true
+        engineLoaded = false
+        engineFinishing = false
+        engineStartPositionMs = positionMs
+        output.setListener(engineListener)
+        output.pause()
+        startEngineTicker()
+        engineLoadJob =
+            scope.launch {
+                val file = iosLocalAudioFile(resource, capture)
+                if (engineCurrent?.id != trackId) {
+                    file?.discard()
+                    return@launch
+                }
+                val error =
+                    if (file == null) {
+                        "No local audio"
+                    } else {
+                        output.load(trackId, file.path, engineStartPositionMs / 1000.0, engineGain(resource), engineHoldSeconds())
+                    }
+                if (error != null) {
+                    file?.discard()
+                    leaveBufferedEngine(song, resource, error)
+                    return@launch
+                }
+                engineCurrent = EngineTrack(trackId, file)
+                engineLoaded = true
+                readinessFlow.value = PlaybackReadiness.READY
+                applyPlaybackVolume()
+                if (wantsPlayback) {
+                    configureAudioSession()
+                    output.play()
+                }
+                engineNext?.takeIf { it.file != null && !it.queued }?.let(::queueEngineNext)
+                updateNowPlayingInfo()
+                sampleChanges.trySend(Unit)
+            }
+    }
+
+    /** Plays the current song through AVPlayer again, at the engine's position. */
+    private fun leaveBufferedEngine(
+        song: SongItem,
+        resource: PlaybackResource,
+        reason: String,
+    ) {
+        PlaybackEventLog.info(PlaybackEventKind.PLAYER, "Buffered engine unavailable", song.id, details = mapOf("reason" to reason))
+        engineFailedInstanceId = playbackInstanceId
+        play(song, resource.url, resource.headers, resource, preservePlaybackInstance = true)
+    }
+
+    private fun stopBufferedEngine() {
+        if (!engineActive) return
+        val positionMs = nativePositionMs()
+        engineActive = false
+        engineLoaded = false
+        engineLoadJob?.cancel()
+        engineLoadJob = null
+        engineTicker?.cancel()
+        engineTicker = null
+        cancelEngineNext(force = true)
+        IosBufferedAudio.output?.stop()
+        engineCurrent?.file?.discard()
+        engineCurrent = null
+        _currentPosition.value = positionMs
+    }
+
+    private fun startEngineTicker() {
+        if (engineTicker?.isActive == true) return
+        engineTicker =
+            scope.launch {
+                while (isActive) {
+                    delay(if (uiObserving) ENGINE_UI_SAMPLE_MS else ENGINE_SAMPLE_MS)
+                    sampleChanges.trySend(Unit)
+                }
+            }
+    }
+
+    private fun prepareEngineNext(
+        song: SongItem,
+        resource: PlaybackResource,
+        queueIndex: Int,
+    ) {
+        engineNext?.let { next ->
+            if (next.song.id == song.id && next.queueIndex == queueIndex) return
+            if (!cancelEngineNext(force = false)) return
+        }
+        val capture = playbackCache?.acquire(resource)
+        if (resource.requiresIosAudioCapture && capture == null) return
+        val next = EngineNext(++nextEngineTrackId, song, resource, queueIndex, capture)
+        engineNext = next
+        next.job =
+            scope.launch {
+                val file = iosLocalAudioFile(resource, capture)
+                if (engineNext !== next) {
+                    file?.discard()
+                    return@launch
+                }
+                if (file == null) {
+                    cancelEngineNext(force = true)
+                    return@launch
+                }
+                next.file = file
+                if (engineLoaded) queueEngineNext(next)
+            }
+    }
+
+    private fun queueEngineNext(next: EngineNext) {
+        val output = IosBufferedAudio.output ?: return
+        val path = next.file?.path ?: return
+        val overlapMs =
+            playbackCrossfadeDurationMs(
+                enabled = Settings.shared.crossfadeEnabled,
+                preserveSameAlbumGapless = Settings.shared.crossfadeGapless,
+                sameAlbum = songsShareAlbum(_currentSong.value, next.song),
+                configuredDurationMs = (Settings.shared.crossfadeDuration * 1000f).toLong(),
+                outgoingDurationMs = _duration.value,
+                incomingDurationMs = next.song.duration?.times(1000L) ?: next.resource.durationSeconds?.times(1000L) ?: Long.MAX_VALUE,
+            )
+        next.queued = output.queueNext(next.id, path, overlapMs / 1000.0, engineGain(next.resource))
+        PlaybackEventLog.info(
+            PlaybackEventKind.PLAYER,
+            if (next.queued) "Next song mixed into the stream" else "Next song came too late to mix",
+            next.song.id,
+            details = mapOf("overlapMs" to overlapMs.toString()),
+        )
+        if (!next.queued) {
+            cancelEngineNext(force = true)
+            engineFinishing = true
+            output.finishWithoutNext()
+        }
+    }
+
+    /** Returns false when the engine already plays into the queued song, which then stays. */
+    private fun cancelEngineNext(force: Boolean): Boolean {
+        val next = engineNext ?: return true
+        if (next.queued && IosBufferedAudio.output?.cancelNext() == false && !force) return false
+        next.job?.cancel()
+        next.file?.discard()
+        playbackCache?.release(next.capture)
+        engineNext = null
+        return true
+    }
+
+    private fun sampleEngine() {
+        val output = IosBufferedAudio.output ?: return
+        val isRendering = engineLoaded && output.isPlaying()
+        _isWaitingToPlay.value = wantsPlayback && !engineLoaded
+        if (engineLoaded) {
+            val durationMs = updatePlaybackDuration((output.durationSeconds() * 1000).toLong())
+            val positionMs = (output.currentSeconds() * 1000).roundToLong().coerceAtMost(durationMs.takeIf { it > 0L } ?: Long.MAX_VALUE)
+            _currentPosition.value = positionMs
+            _bufferedPosition.value = durationMs
+            skipDetectedSilence(positionMs)
+            // Without a next song ready shortly before the mixing point, let this one play out to its end.
+            val holdPointMs = durationMs - (engineHoldSeconds() * 1000).toLong()
+            if (durationMs > 0L && !engineFinishing && engineNext?.queued != true && positionMs >= holdPointMs - ENGINE_NEXT_DEADLINE_MS) {
+                engineFinishing = true
+                output.finishWithoutNext()
+            }
+        }
+        if (engineLastRendering != isRendering) {
+            engineLastRendering = isRendering
+            if (wantsPlayback || !isRendering) updateNowPlayingInfo()
+        }
+        playbackReporter.onPlaybackSample(
+            playbackInstanceId = playbackInstanceId,
+            resource = _currentPlaybackResource.value,
+            positionMs = _currentPosition.value,
+            isRendering = isRendering,
+            wantsPlayback = wantsPlayback,
+            playbackSpeed = _playbackSpeed.value,
+        )
+        sleepTimerProgress.tryEmit(_currentPosition.value to _duration.value)
+    }
+
+    private val engineListener =
+        object : IosBufferedAudioListener {
+            override fun onTrackStarted(trackId: Long) {
+                val next = engineNext?.takeIf { it.id == trackId } ?: return
+                engineNext = null
+                finishEngineTransition(next)
+            }
+
+            override fun onTrackFinished(trackId: Long) {
+                if (!engineActive || engineCurrent?.id != trackId) return
+                cancelEngineNext(force = true)
+                _currentPosition.value = _duration.value
+                notifyPlaybackEnded()
+            }
+
+            override fun onTrackFailed(
+                trackId: Long,
+                message: String,
+            ) {
+                if (!engineActive) return
+                if (engineNext?.id == trackId) {
+                    cancelEngineNext(force = false)
+                    return
+                }
+                val song = _currentSong.value ?: return
+                val resource = _currentPlaybackResource.value ?: return
+                if (engineCurrent?.id == trackId) leaveBufferedEngine(song, resource, message)
+            }
+        }
+
+    private fun finishEngineTransition(next: EngineNext) {
+        val output = IosBufferedAudio.output ?: return
+        val transitionedSong =
+            if (queue.songs.value
+                    .getOrNull(next.queueIndex)
+                    ?.id == next.song.id && isNextQueueIndex(next.queueIndex)
+            ) {
+                queue.skipTo(next.queueIndex)
+            } else {
+                null
+            }
+        _currentPosition.value = _duration.value
+        if (transitionedSong == null) {
+            // The song already plays, but the queue no longer follows it; end here so the queue picks what is next.
+            output.pause()
+            next.file?.discard()
+            playbackCache?.release(next.capture)
+            engineCurrent = EngineTrack(next.id, null)
+            notifyPlaybackEnded()
+            return
+        }
+        val isSameSongOccurrence = _currentSong.value?.id == next.song.id
+        completedPlaybackInstanceEvents.tryEmit(playbackInstanceId)
+        playbackReporter.onPlaybackEnded(playbackInstanceId, _currentPosition.value)
+        engineCurrent?.file?.discard()
+        engineCurrent = EngineTrack(next.id, next.file)
+        engineFinishing = false
+        if (playbackCapture === next.capture) playbackCache?.release(next.capture) else playbackCapture = next.capture
+        _currentPlaybackResource.value = next.resource
+        _currentSong.value = transitionedSong
+        metadataDurationSeconds = transitionedSong.duration?.takeIf { it > 0L } ?: next.resource.durationSeconds?.takeIf { it > 0L }
+        playbackInstanceId = ++nextPlaybackInstanceId
+        playbackInstanceFlow.value = playbackInstanceId to transitionedSong
+        _currentPosition.value = (output.currentSeconds() * 1000).roundToLong()
+        _duration.value = preferredPlaybackDurationMs(metadataDurationSeconds, (output.durationSeconds() * 1000).toLong())
+        _bufferedPosition.value = _duration.value
+        publishedDurationMs = -1L
+        didEmitEof = false
+        pendingEofPlaybackInstanceId = null
+        _loadError.value = null
+        wasPlayingBeforeInterruption = false
+        resourceReloadGeneration++
+        isResourceReloadSeekPending = false
+        resourceReloadFallback = null
+        lastSilenceSkipEndMs = 0L
+        _isPlaying.value = wantsPlayback
+        startSilenceAnalysis(transitionedSong, next.resource)
+        applyPlaybackVolume()
+        loadNowPlayingArtwork(transitionedSong)
+        updateNowPlayingInfo()
+        PlaybackEventLog.info(
+            PlaybackEventKind.PLAYER,
+            "Engine continued into the next song",
+            next.song.id,
+            details = mapOf("positionMs" to _currentPosition.value.toString()),
+        )
+        if (isSameSongOccurrence) transitionRequestsFlow.tryEmit(transitionedSong)
+    }
+
+    /** Moves the playing song between AVPlayer and the engine when the route starts or stops rendering ahead. */
+    private fun switchPlaybackOutputPath() {
+        val song = _currentSong.value ?: return
+        val resource = _currentPlaybackResource.value ?: return
+        if (playbackInstanceId == 0L || _loadError.value != null || isQueueTransitionPending) return
+        if (engineActive == canUseBufferedEngine(resource)) return
+        play(song, resource.url, resource.headers, resource, preservePlaybackInstance = true)
+    }
+
+    private fun seekBufferedEngine(position: Long) {
+        val output = IosBufferedAudio.output ?: return
+        playbackReporter.onSeek(
+            playbackInstanceId = playbackInstanceId,
+            fromPositionMs = _currentPosition.value,
+            toPositionMs = position,
+            continuePlaying = wantsPlayback,
+        )
+        lastSilenceSkipEndMs = 0L
+        didEmitEof = false
+        pendingEofPlaybackInstanceId = null
+        engineFinishing = false
+        if (engineLoaded) {
+            output.seek(position / 1000.0)?.let { error ->
+                PlaybackEventLog.info(PlaybackEventKind.PLAYER, "Engine seek failed", _currentSong.value?.id, details = mapOf("reason" to error))
+            }
+            // A seek drops the mixed-in next song; it is mixed in again from its file.
+            engineNext?.let { next ->
+                next.queued = false
+                if (next.file != null) queueEngineNext(next)
+            }
+        } else {
+            engineStartPositionMs = position
+        }
+        _currentPosition.value = position
+        sampleChanges.trySend(Unit)
+        updateNowPlayingInfo()
     }
 
     // A seek to the current time discards audio the route already buffered, so the tap renders it again.
@@ -2250,6 +2708,8 @@ class MusicPlayer internal constructor(
     fun getAudioSessionId(): Int = 0
 
     fun release() {
+        stopBufferedEngine()
+        IosBufferedAudio.output?.setListener(null)
         volumeObservation?.close()
         volumeObservation = null
         cancelPreparedPlayback()
@@ -2594,6 +3054,13 @@ class MusicPlayer internal constructor(
         remoteTargets += command to command.addTargetWithHandler(handler)
     }
 
+    private fun isOutputRendering(): Boolean =
+        if (engineActive) {
+            engineLoaded && IosBufferedAudio.output?.isPlaying() == true
+        } else {
+            player.timeControlStatus == AVPlayerTimeControlStatusPlaying
+        }
+
     private fun updateNowPlayingInfo() {
         val song = _currentSong.value ?: return
         publishedDurationMs = _duration.value
@@ -2606,7 +3073,7 @@ class MusicPlayer internal constructor(
                 MPMediaItemPropertyPlaybackDuration to _duration.value / 1000.0,
                 MPNowPlayingInfoPropertyElapsedPlaybackTime to currentPositionMs() / 1000.0,
                 MPNowPlayingInfoPropertyPlaybackRate to
-                    if (_isPlaying.value && player.timeControlStatus == AVPlayerTimeControlStatusPlaying) _playbackSpeed.value else 0f,
+                    if (_isPlaying.value && isOutputRendering()) _playbackSpeed.value else 0f,
                 MPNowPlayingInfoPropertyMediaType to 1L,
                 MPNowPlayingInfoPropertyPlaybackQueueIndex to if (queueIndex >= 0) queueIndex else 0,
                 MPNowPlayingInfoPropertyPlaybackQueueCount to queueList.size,
