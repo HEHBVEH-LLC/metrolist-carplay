@@ -66,11 +66,12 @@ jobs:
   build:
     needs: sync
     if: needs.sync.outputs.release != ''
-    runs-on: macos-latest
+    # The free Apple Silicon runner has 7 GB, too little to link the release framework; the Intel one has 14 GB.
+    runs-on: macos-15-intel
     timeout-minutes: 180
     env:
       RELEASE: ${{ needs.sync.outputs.release }}
-      # The release framework link needs most of the 7 GB runner; one worker keeps a single compiler heap.
+      # One worker keeps a single compiler heap for the release framework link.
       GRADLE_OPTS: >-
         -Dorg.gradle.jvmargs="-XX:MaxRAMPercentage=75.0 -XX:+UseParallelGC -Dkotlin.daemon.jvm.options=-XX:MaxRAMPercentage=75.0"
       ORG_GRADLE_PROJECT_org.gradle.workers.max: "1"
