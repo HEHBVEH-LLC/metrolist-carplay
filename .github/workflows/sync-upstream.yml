@@ -70,6 +70,10 @@ jobs:
     timeout-minutes: 180
     env:
       RELEASE: ${{ needs.sync.outputs.release }}
+      # The release framework link needs most of the 7 GB runner; one worker keeps a single compiler heap.
+      GRADLE_OPTS: >-
+        -Dorg.gradle.jvmargs="-XX:MaxRAMPercentage=75.0 -XX:+UseParallelGC -Dkotlin.daemon.jvm.options=-XX:MaxRAMPercentage=75.0"
+      ORG_GRADLE_PROJECT_org.gradle.workers.max: "1"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -79,6 +83,10 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
+      - name: Link the shared framework
+        env:
+          CONFIGURATION: Release
+        run: ./gradlew :shared:linkReleaseFrameworkIosArm64 --no-configuration-cache
       - name: Build the app
         working-directory: iosApp
         run: |
