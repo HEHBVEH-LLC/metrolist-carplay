@@ -50,14 +50,15 @@ work="$HOME/Library/Caches/metrolist-carplay-ipa"
 mkdir -p "$work"
 
 # The Release link needs most of an 8 GB Mac; one worker keeps a single compiler heap.
-export GRADLE_OPTS='-Dorg.gradle.jvmargs="-XX:MaxRAMPercentage=80.0 -XX:+UseParallelGC"'
+export GRADLE_OPTS='-Dorg.gradle.jvmargs="-XX:MaxRAMPercentage=90.0 -XX:+UseParallelGC"'
+./gradlew --stop > /dev/null
+trap './gradlew --stop > /dev/null' EXIT
 framework_task="link${configuration}FrameworkIosArm64"
 CONFIGURATION=$configuration ./gradlew ":shared:$framework_task" --max-workers=1 --no-configuration-cache
 
 xcodebuild -project iosApp/iosApp.xcodeproj -scheme iosApp -configuration "$configuration" \
   -destination 'generic/platform=iOS' -derivedDataPath "$work/DerivedData" \
   CODE_SIGNING_ALLOWED=NO ENABLE_DEBUG_DYLIB=NO build
-./gradlew --stop > /dev/null
 
 # Sign ad hoc with the entitlements, so the signing tool knows which capabilities to request.
 group=$(sed -n 's/^METROLIST_APP_GROUP_ID = //p' iosApp/Configuration/Config.xcconfig)
