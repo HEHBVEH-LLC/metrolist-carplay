@@ -84,6 +84,8 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
+          # The runner's preinstalled JDK predates the 25.0.5.1 update the build requires.
+          check-latest: true
       - name: Link the shared framework
         env:
           CONFIGURATION: Release
