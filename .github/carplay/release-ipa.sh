@@ -51,9 +51,8 @@ mkdir -p "$work"
 
 # The Release link needs most of an 8 GB Mac; one worker keeps a single compiler heap.
 export GRADLE_OPTS='-Dorg.gradle.jvmargs="-XX:MaxRAMPercentage=80.0 -XX:+UseParallelGC"'
-export ORG_GRADLE_PROJECT_org.gradle.workers.max=1
 framework_task="link${configuration}FrameworkIosArm64"
-CONFIGURATION=$configuration ./gradlew ":shared:$framework_task" --no-configuration-cache
+CONFIGURATION=$configuration ./gradlew ":shared:$framework_task" --max-workers=1 --no-configuration-cache
 
 xcodebuild -project iosApp/iosApp.xcodeproj -scheme iosApp -configuration "$configuration" \
   -destination 'generic/platform=iOS' -derivedDataPath "$work/DerivedData" \
