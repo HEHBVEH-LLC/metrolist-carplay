@@ -1529,9 +1529,10 @@ internal class IosPlaybackController(
         songs: List<SongItem>,
         startIndex: Int,
         title: String?,
-    ) {
-        val song = songs.getOrNull(startIndex) ?: return
-        requestPlayback(song, songs, startIndex, startPositionMs = 0L, startPlaying = false, preserveShuffle = false) ?: return
+    ): String? {
+        val song = songs.getOrNull(startIndex) ?: return null
+        val selected =
+            requestPlayback(song, songs, startIndex, startPositionMs = 0L, startPlaying = false, preserveShuffle = false) ?: return null
         val job = resolveJob
         job?.invokeOnCompletion { error ->
             if (error == null && resolveJob === job) {
@@ -1556,6 +1557,7 @@ internal class IosPlaybackController(
             }
             throw error
         }
+        return selected.id
     }
 
     private fun discardPendingPlayback() {

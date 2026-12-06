@@ -1223,7 +1223,15 @@ class MusicService :
             }
         }
         serviceScope.launch {
-            combine(player.playbackSpeed, player.duration) { _, _ -> Unit }.collect { syncDiscordState() }
+            combine(
+                player.playbackSpeed,
+                player.duration,
+                player.wantsPlaybackState,
+                player.playbackStateFlow,
+                isPlaybackLoading,
+            ) { _, _, _, _, _ -> Unit }
+                .combine(castManager.state.map { it.isBuffering }.distinctUntilChanged()) { _, _ -> Unit }
+                .collect { syncDiscordState() }
         }
         serviceScope.launch {
             DiscordRpcManager.settingsRevision.collect { syncDiscordState() }
@@ -1692,7 +1700,8 @@ class MusicService :
         var failedResource = player.currentPlaybackResource.value
         var hints = song.toAndroidContentHints(wantVideo = failedResource?.hasVideo ?: Settings.shared.videoViewerVisible)
         var lastFailure = failure.cause ?: IllegalStateException(failure.message)
-        var lastHttpStatusCode = failure.httpStatusCode ?: lastFailure.findMedia3HttpStatusCode()
+        var lastHttpStatusCode =
+            failure.httpStatusCode ?: lastFailure.findMedia3HttpStatusCode() ?: lastFailure.findPlaybackHttpStatusCode()
         var failureCategory =
             failure.category.takeUnless { it == PlaybackFailureCategory.UNKNOWN }
                 ?: lastHttpStatusCode?.let(PlaybackFailureClassifier::fromHttpStatus)
@@ -1787,8 +1796,15 @@ class MusicService :
             val freshResource = recoveryResource.resource
             if (freshResource == null) {
                 lastFailure = recoveryResource.failure ?: lastFailure
-                failureCategory = lastFailure.media3PlaybackFailureCategory()
-                break
+                val resolveFailureCategory = lastFailure.media3PlaybackFailureCategory()
+                // A configuration retry with no playable response still needs the rejected stream's fallback.
+                if (decision.action != PlaybackRecoveryAction.RELOAD_PLAYER_CONFIG ||
+                    resolveFailureCategory != PlaybackFailureCategory.PLAYABILITY
+                ) {
+                    lastHttpStatusCode = lastFailure.findMedia3HttpStatusCode() ?: lastFailure.findPlaybackHttpStatusCode()
+                    failureCategory = resolveFailureCategory
+                }
+                continue
             }
 
             var prepareFailure: Throwable? = null
@@ -3158,10 +3174,12 @@ class MusicService :
         songs: List<SongItem>,
         startIndex: Int,
         title: String?,
-    ): Boolean {
+    ): String? {
         if (castManager.state.value.isConnected) {
-            playQueue(songs, startIndex, queueTitle = title, fromRemote = true, startPlaying = false)
-            return true
+            val (playableSongs, selectedIndex) =
+                filteredQueueSelection(songs, startIndex, BlockedContent.snapshot()::isBlocked) ?: return null
+            playQueue(playableSongs, selectedIndex, queueTitle = title, fromRemote = true, startPlaying = false)
+            return playableSongs[selectedIndex].id
         }
         player.pause()
         player.cancelPendingQueuePlayback()
@@ -3172,13 +3190,13 @@ class MusicService :
                     isCurrent() && requestId == player.latestQueuePlaybackRequestId && !castManager.state.value.isConnected
                 }
             }
-        if (loaded) {
-            syncPlayback.onLocalTrackLoaded()
-            if (Settings.shared.autoLoadMore && queueCoordinator.recommendationBootstrapJob == null) {
-                bootstrapRecommendations(queueCoordinator.recommendationSeedSongId ?: songs.getOrNull(startIndex)?.id ?: return true)
-            }
+        if (!loaded) return null
+        val selectedTrackId = player.currentSong.value?.id ?: return null
+        syncPlayback.onLocalTrackLoaded()
+        if (Settings.shared.autoLoadMore && queueCoordinator.recommendationBootstrapJob == null) {
+            bootstrapRecommendations(queueCoordinator.recommendationSeedSongId ?: selectedTrackId)
         }
-        return loaded
+        return selectedTrackId
     }
 
     fun extendPlaylistBeforeSkip(resumePlayback: Boolean? = null): Boolean = queueCoordinator.extendPlaylistBeforeSkip(resumePlayback)
@@ -4007,7 +4025,10 @@ class MusicService :
                 return
             }
         val cast = castManager.state.value.takeIf { it.isConnected }
-        val isPlaying = cast?.isPlaying ?: player.isPlaying.value
+        val isLoading =
+            isPlaybackLoading.value ||
+                (cast?.isBuffering ?: (player.wantsPlayback && player.playbackState == Player.STATE_BUFFERING))
+        val isPlaying = !isLoading && (cast?.isPlaying ?: player.isPlaying.value)
 
         val timestamps =
             discordPlaybackTimestamps(
@@ -4067,6 +4088,7 @@ class MusicService :
             songId = song.id,
             isPlaying = isPlaying,
             status = PresenceStatus.Online,
+            isLoading = isLoading,
         )
     }
 }
