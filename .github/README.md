@@ -12,14 +12,20 @@ While the engine plays, the equalizer, pitch and speed settings do not apply, an
 
 ## Install
 
-Each new Metrolist release is merged into the `carplay` branch, built, and published under [Releases](https://github.com/hehbveh/metrolist-carplay/releases) as an IPA (`Metrolist-CarPlay-<version>.ipa`). The IPA is not signed with a certificate; sign and install it with [Sideloadly](https://sideloadly.io) or a similar tool, using an Apple developer account whose App ID has CarPlay Audio, SiriKit, App Groups and Associated Domains enabled. CarPlay audio apps need Apple's CarPlay entitlement, which a free account cannot get.
+Each new Metrolist release is merged into the `carplay` branch, built on a Mac, and published under [Releases](https://github.com/hehbveh/metrolist-carplay/releases) as an IPA (`Metrolist-CarPlay-<version>.ipa`). The IPA is not signed with a certificate; sign and install it with [Sideloadly](https://sideloadly.io) or a similar tool, using an Apple developer account whose App ID has CarPlay Audio, SiriKit, App Groups and Associated Domains enabled. CarPlay audio apps need Apple's CarPlay entitlement, which a free account cannot get.
 
 ## Keeping up with Metrolist
 
-`.github/workflows/sync-upstream.yml` runs daily, on demand and on every push to `carplay`:
+`.github/workflows/sync-upstream.yml` runs daily, on demand and on every push to `carplay` (including GitHub's **Sync fork** button). It merges `MetrolistGroup/Metrolist` `main` into `carplay`; on a conflict it stops and the merge has to be done by hand. When Metrolist has published a release that this fork has no IPA for, the run shows a notice.
 
-1. It merges `MetrolistGroup/Metrolist` `main` into `carplay`. On a conflict it stops and the merge has to be done by hand.
-2. When Metrolist has published a release that this fork has not built yet, it builds the IPA and publishes it as a release of this fork, tagged `<version>-carplay`. Run the workflow by hand with **Build even without a new release** to build the current `carplay` branch.
+GitHub's free macOS runners cannot link the Release build: the Apple Silicon runner runs out of memory and the Intel runner hits the job time limit. So the IPA is built on a Mac with Xcode and JDK 25, signed in to the `gh` CLI:
+
+```bash
+git switch carplay && git pull
+.github/carplay/release-ipa.sh
+```
+
+It builds the pushed `carplay` branch and publishes it as a release tagged `<version>-carplay`. `--force` publishes another build of the same version, and `--debug` builds the lighter Debug configuration.
 
 Pushing merges that change upstream's workflow files needs a `SYNC_TOKEN` secret holding a token with the `workflow` scope.
 
