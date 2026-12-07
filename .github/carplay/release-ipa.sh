@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Builds an unsigned IPA of the pushed carplay branch and publishes it as a release of this fork.
+# Builds an unsigned IPA of the pushed carplay branch on this Mac and publishes it as a release of this fork.
+# The sync workflow normally does this on a Blacksmith runner; this is the fallback.
 #
 #   .github/carplay/release-ipa.sh            build the latest Metrolist release, if not published yet
 #   .github/carplay/release-ipa.sh --force    build and publish again, with a timestamped tag
@@ -19,7 +20,7 @@ for arg in "$@"; do
   esac
 done
 
-repo=hehbveh/metrolist-carplay
+repo=HEHBVEH-LLC/metrolist-carplay
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 cd "$root"
 

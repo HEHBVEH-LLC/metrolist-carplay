@@ -7,6 +7,11 @@ on:
   push:
     branches: [carplay]
   workflow_dispatch:
+    inputs:
+      force_build:
+        description: Build even without a new release
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -18,6 +23,8 @@ concurrency:
 jobs:
   sync:
     runs-on: ubuntu-latest
+    outputs:
+      release: ${{ steps.release.outputs.release }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -41,14 +48,68 @@ jobs:
             exit 1
           fi
           git push origin carplay
-      # GitHub's free macOS runners cannot link the Release framework, so the IPA is built on a Mac.
-      - name: Check for a Metrolist release this fork has not built
+      - name: Find a Metrolist release this fork has not built
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE_BUILD: ${{ inputs.force_build }}
+        run: |
+          upstream=$(gh release view --repo MetrolistGroup/Metrolist --json tagName --jq .tagName)
+          if [ "$FORCE_BUILD" = "true" ]; then
+            echo "release=${upstream}-carplay.$(date -u +%Y%m%d%H%M)" >> "$GITHUB_OUTPUT"
+          elif ! gh release view "${upstream}-carplay" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "release=${upstream}-carplay" >> "$GITHUB_OUTPUT"
+          else
+            echo "${upstream}-carplay is already published."
+          fi
+
+  build:
+    needs: sync
+    if: needs.sync.outputs.release != ''
+    # Linking the Release framework needs more memory than GitHub's free macOS runners have (24 GB here).
+    runs-on: blacksmith-6vcpu-macos-latest
+    timeout-minutes: 120
+    env:
+      RELEASE: ${{ needs.sync.outputs.release }}
+      # Matches upstream's iOS release build.
+      GRADLE_OPTS: >-
+        -Dorg.gradle.jvmargs="-XX:MaxRAMPercentage=60.0 -XX:+UseParallelGC -Dkotlin.daemon.jvm.options=-XX:MaxRAMPercentage=60.0"
+      ORG_GRADLE_PROJECT_org.gradle.workers.max: "2"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: carplay
+          submodules: recursive
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+          # The runner's preinstalled JDK can predate the 25.0.5.1 update the build requires.
+          check-latest: true
+      - name: Link the shared framework
+        env:
+          CONFIGURATION: Release
+        run: ./gradlew :shared:linkReleaseFrameworkIosArm64 --no-configuration-cache
+      - name: Build the app
+        run: |
+          xcodebuild -project iosApp/iosApp.xcodeproj -scheme iosApp -configuration Release \
+            -destination 'generic/platform=iOS' -derivedDataPath build/ipa CODE_SIGNING_ALLOWED=NO ENABLE_DEBUG_DYLIB=NO build
+      # Sign ad hoc with the entitlements, so the signing tool knows which capabilities to request.
+      - name: Package the IPA
+        run: |
+          group=$(sed -n 's/^METROLIST_APP_GROUP_ID = //p' iosApp/Configuration/Config.xcconfig)
+          sed "s/\$(METROLIST_APP_GROUP_ID)/$group/" iosApp/Configuration/iosApp.entitlements > app.entitlements
+          sed "s/\$(METROLIST_APP_GROUP_ID)/$group/" iosApp/MetrolistWidget/MetrolistWidget.entitlements > widget.entitlements
+          mkdir Payload
+          cp -R build/ipa/Build/Products/Release-iphoneos/Metrolist.app Payload/
+          app=Payload/Metrolist.app
+          for framework in "$app"/Frameworks/*; do codesign --force --sign - "$framework"; done
+          codesign --force --sign - --entitlements widget.entitlements "$app/PlugIns/MetrolistWidget.appex"
+          codesign --force --sign - --entitlements app.entitlements "$app"
+          zip -qry "Metrolist-CarPlay-${RELEASE%-carplay*}.ipa" Payload
+      - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          upstream=$(gh release view --repo MetrolistGroup/Metrolist --json tagName --jq .tagName)
-          if gh release view "${upstream}-carplay" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            echo "${upstream}-carplay is already published."
-          else
-            echo "::notice::Metrolist ${upstream} has no IPA yet. Run .github/carplay/release-ipa.sh on a Mac."
-          fi
+          gh release create "$RELEASE" Metrolist-CarPlay-*.ipa --target "$(git rev-parse HEAD)" --title "$RELEASE" \
+            --notes "Metrolist ${RELEASE%-carplay*} with the CarPlay audio engine (Release build). Sign and install the IPA with Sideloadly."
