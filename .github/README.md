@@ -25,7 +25,7 @@ git switch carplay && git pull
 .github/carplay/release-ipa.sh
 ```
 
-It builds the pushed `carplay` branch and publishes it as a release tagged `<version>-carplay`. `--force` publishes another build of the same version, and `--debug` builds the lighter Debug configuration.
+It builds the pushed `carplay` branch in the Debug configuration and publishes it as a release tagged `<version>-carplay`. `--force` publishes another build of the same version. `--release` builds the Release configuration, whose link needs well over 8 GB of RAM.
 
 Pushing merges that change upstream's workflow files needs a `SYNC_TOKEN` secret holding a token with the `workflow` scope.
 

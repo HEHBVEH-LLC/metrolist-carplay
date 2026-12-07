@@ -3,19 +3,19 @@
 #
 #   .github/carplay/release-ipa.sh            build the latest Metrolist release, if not published yet
 #   .github/carplay/release-ipa.sh --force    build and publish again, with a timestamped tag
-#   .github/carplay/release-ipa.sh --debug    use the Debug configuration (faster and lighter to build)
+#   .github/carplay/release-ipa.sh --release  use the Release configuration (needs well over 8 GB of RAM)
 #
-# GitHub's free macOS runners cannot link the Release framework: the Apple Silicon one runs out of memory
-# and the Intel one was still linking when it hit the job time limit.
+# Linking the Release framework runs out of memory on an 8 GB Mac and on GitHub's free Apple Silicon runner,
+# and GitHub's Intel runner was still linking when it hit the job time limit. So builds default to Debug.
 set -euo pipefail
 
 force=false
-configuration=Release
+configuration=Debug
 for arg in "$@"; do
   case "$arg" in
     --force) force=true ;;
-    --debug) configuration=Debug ;;
-    *) echo "Usage: $0 [--force] [--debug]" >&2; exit 1 ;;
+    --release) configuration=Release ;;
+    *) echo "Usage: $0 [--force] [--release]" >&2; exit 1 ;;
   esac
 done
 
@@ -49,7 +49,7 @@ echo "Building $release ($configuration) from ${commit:0:9}"
 work="$HOME/Library/Caches/metrolist-carplay-ipa"
 mkdir -p "$work"
 
-# The Release link needs most of an 8 GB Mac; one worker keeps a single compiler heap.
+# Give the compiler most of the RAM; one worker keeps a single compiler heap.
 export GRADLE_OPTS='-Dorg.gradle.jvmargs="-XX:MaxRAMPercentage=90.0 -XX:+UseParallelGC"'
 ./gradlew --stop > /dev/null
 trap './gradlew --stop > /dev/null' EXIT
